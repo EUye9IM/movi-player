@@ -6,6 +6,13 @@
 import { Logger } from "../utils/Logger";
 import type { SubtitleCue } from "../types";
 import { KARAOKE_GHOST_DELIM } from "./sanitizeVttHtml";
+import {
+  escapeSubtitleText,
+  pickPrimarySubtitleCue,
+  selectActiveSubtitleCues,
+  SUBTITLE_EXTENDED_END_TOLERANCE,
+  SUBTITLE_START_TOLERANCE,
+} from "./subtitleCues";
 
 const TAG = "CanvasRenderer";
 
@@ -403,8 +410,18 @@ export class CanvasRenderer {
   private static readonly VR_MAX_FOV = 2.0944; // 120° — most zoomed-out
 
 
-  // Subtitle rendering
+  // Subtitle rendering. `activeSubtitleCue` is the primary cue (image
+  // rendering and karaoke lookahead still need one); `activeSubtitleCues` is
+  // the full set on screen, which is what the text renderer draws.
   private activeSubtitleCue: SubtitleCue | null = null;
+  private activeSubtitleCues: SubtitleCue[] = [];
+  /**
+   * True while an external-subtitle timer owns the active set. The presentation
+   * loop calls updateActiveSubtitle() continuously; without this flag it would
+   * recompute from the (empty) embedded cache and wipe the external cues every
+   * frame.
+   */
+  private externalSubtitleCuesActive = false;
   // Cached text/cue used in the last innerHTML write. renderSubtitles() runs
   // every animation frame; without this guard we re-write innerHTML 60×/sec
   // even when the cue text hasn't changed, restarting the fade-in animation
@@ -4124,6 +4141,8 @@ export class CanvasRenderer {
    * If a single cue is provided, it's added to the list (maintaining active cues)
    */
   setSubtitleCues(cues: SubtitleCue[]): void {
+    // The embedded path is taking over from an external subtitle file.
+    this.externalSubtitleCuesActive = false;
     Logger.debug(TAG, `Setting subtitle cues: ${cues.length} cue(s)`);
     cues.forEach((cue, i) => {
       if (cue.image) {
@@ -4158,13 +4177,18 @@ export class CanvasRenderer {
         return adjustedTime <= cue.end + 0.5;
       });
 
-      // Check if this cue already exists (same start time)
+      // Check if this cue already exists. Key on the text as well as the
+      // start: two languages in one file often share a start time, and
+      // replacing by start alone discarded the first one.
       const existingIndex = this.subtitleCues.findIndex(
-        (cue) => Math.abs(cue.start - newCue.start) < 0.01,
+        (cue) =>
+          Math.abs(cue.start - newCue.start) < 0.01 &&
+          (cue.text ?? "") === (newCue.text ?? "") &&
+          !!cue.image === !!newCue.image,
       );
 
       if (existingIndex >= 0) {
-        // Replace existing cue with same start time
+        // Replace the same cue delivered again (re-configure, re-seek)
         this.subtitleCues[existingIndex] = newCue;
       } else {
         // Add new cue
@@ -4181,6 +4205,35 @@ export class CanvasRenderer {
     // Update active subtitle immediately
     this.updateActiveSubtitle();
     // Also trigger render to update display
+    this.renderSubtitles();
+  }
+
+  /**
+   * Set exactly which cues are on screen, without touching the cached list.
+   *
+   * The external-subtitle timer owns its cue list and calls this whenever the
+   * set of covering cues changes. Going through setSubtitleCues() would
+   * replace the renderer's cache with only the cues active at this instant,
+   * so seeking or a delay change could no longer find the rest.
+   */
+  setActiveSubtitleCues(cues: SubtitleCue[]): void {
+    this.externalSubtitleCuesActive = true;
+    this.activeSubtitleCues = cues;
+    const adjustedTime = this.getCurrentPlaybackTime() - this.subtitleDelay;
+    this.activeSubtitleCue = pickPrimarySubtitleCue(cues, adjustedTime);
+    this.renderSubtitles();
+  }
+
+  /**
+   * Hand control back to the embedded subtitle path. Called when a muxed
+   * track is selected after an external file; until the first decoded cue
+   * arrives, the external file's last frame would otherwise stay on screen.
+   */
+  endExternalSubtitleCues(): void {
+    this.externalSubtitleCuesActive = false;
+    this.subtitleCues = [];
+    this.activeSubtitleCues = [];
+    this.activeSubtitleCue = null;
     this.renderSubtitles();
   }
 
@@ -4524,6 +4577,8 @@ export class CanvasRenderer {
   clearSubtitles(): void {
     this.subtitleCues = [];
     this.activeSubtitleCue = null;
+    this.activeSubtitleCues = [];
+    this.externalSubtitleCuesActive = false;
     this._lastRenderedSubtitleKey = "";
     this._lastRenderedSubtitlePlain = "";
     this._lastSubtitleLineCount = 0;
@@ -4727,6 +4782,9 @@ export class CanvasRenderer {
 
   private updateActiveSubtitle(): void {
     if (this.subtitleHeld) return;
+    // An external-subtitle timer owns the active set; the embedded cache is
+    // empty for those sources and must not erase it every frame.
+    if (this.externalSubtitleCuesActive) return;
     // Use getCurrentPlaybackTime() instead of this.currentTime to ensure accurate timing
     // this.currentTime is only updated when frames are drawn, but subtitles need real-time updates
     const currentTime = this.getCurrentPlaybackTime();
@@ -4736,78 +4794,63 @@ export class CanvasRenderer {
     // offset can be changed mid-playback without re-decoding.
     const adjustedTime = currentTime - this.subtitleDelay;
     const previousCue = this.activeSubtitleCue;
-    this.activeSubtitleCue = null;
 
-    // Increased tolerance for subtitle matching:
-    // - Start tolerance: 100ms (show subtitle slightly early)
-    // - End tolerance: 200ms (keep subtitle visible slightly longer to prevent quick disappearance)
-    const startTolerance = 0.1; // 100ms
-    const endTolerance = 0.2; // 200ms
+    // Every cue whose window covers this instant belongs on screen. Two
+    // languages in one file routinely share a timeline (two SRT blocks, two
+    // ASS Dialogue events); keeping only the most-centred cue was why the
+    // second one never appeared.
+    const matches = selectActiveSubtitleCues(
+      this.subtitleCues,
+      adjustedTime,
+    );
 
-    // Find the best matching subtitle (prefer exact match, then closest)
-    let bestCue: SubtitleCue | null = null;
-    let bestScore = Infinity;
-
-    for (const cue of this.subtitleCues) {
-      // Check if current time is within the subtitle's time range (with tolerance)
-      const isInRange =
-        adjustedTime >= cue.start - startTolerance &&
-        adjustedTime <= cue.end + endTolerance;
-
-      if (isInRange) {
-        // Calculate a score - prefer cues that are more centered in their time range
-        const cueCenter = (cue.start + cue.end) / 2;
-        const distanceFromCenter = Math.abs(adjustedTime - cueCenter);
-        const score = distanceFromCenter;
-
-        // If this cue is better (closer to center), use it
-        if (score < bestScore) {
-          bestScore = score;
-          bestCue = cue;
-        }
-      }
-    }
-
-    // If we found a matching cue, use it
-    if (bestCue) {
-      this.activeSubtitleCue = bestCue;
-      if (previousCue !== bestCue) {
-        if (bestCue.image) {
+    if (matches.length > 0) {
+      this.activeSubtitleCues = matches;
+      const primary =
+        pickPrimarySubtitleCue(matches, adjustedTime) ?? matches[0];
+      this.activeSubtitleCue = primary;
+      if (previousCue !== primary) {
+        if (primary.image) {
           Logger.debug(
             TAG,
-            `Active subtitle changed at ${currentTime.toFixed(2)}s: [IMAGE] ${bestCue.image.width}x${bestCue.image.height} (${bestCue.start.toFixed(2)}s - ${bestCue.end.toFixed(2)}s)`,
+            `Active subtitle changed at ${currentTime.toFixed(2)}s: [IMAGE] ${primary.image.width}x${primary.image.height} (${primary.start.toFixed(2)}s - ${primary.end.toFixed(2)}s)`,
           );
         } else {
           Logger.debug(
             TAG,
-            `Active subtitle changed at ${currentTime.toFixed(2)}s: "${bestCue.text?.substring(0, 30)}..." (${bestCue.start.toFixed(2)}s - ${bestCue.end.toFixed(2)}s)`,
+            `Active subtitle changed at ${currentTime.toFixed(2)}s: "${primary.text?.substring(0, 30)}..." (${primary.start.toFixed(2)}s - ${primary.end.toFixed(2)}s), ${matches.length} cue(s) on screen`,
           );
         }
       }
-    } else if (previousCue) {
-      // If no cue matches but we had one before, check if we should keep showing it
-      // Keep showing previous cue if we're still within extended tolerance
-      const extendedEndTolerance = 0.3; // 300ms extended tolerance
+      return;
+    }
+
+    // No cue matches. Keep the primary briefly within an extended end
+    // tolerance so a gap of a few frames doesn't blink the caption off.
+    if (previousCue) {
       if (
-        adjustedTime >= previousCue.start - startTolerance &&
-        adjustedTime <= previousCue.end + extendedEndTolerance
+        adjustedTime >= previousCue.start - SUBTITLE_START_TOLERANCE &&
+        adjustedTime <= previousCue.end + SUBTITLE_EXTENDED_END_TOLERANCE
       ) {
-        // Keep showing previous cue a bit longer
         this.activeSubtitleCue = previousCue;
+        this.activeSubtitleCues = [previousCue];
+        return;
+      }
+      if (previousCue.image) {
+        Logger.debug(
+          TAG,
+          `Subtitle cleared at ${currentTime.toFixed(2)}s (was: [IMAGE] ${previousCue.image.width}x${previousCue.image.height} at ${previousCue.start.toFixed(2)}s - ${previousCue.end.toFixed(2)}s)`,
+        );
       } else {
-        if (previousCue.image) {
-          Logger.debug(
-            TAG,
-            `Subtitle cleared at ${currentTime.toFixed(2)}s (was: [IMAGE] ${previousCue.image.width}x${previousCue.image.height} at ${previousCue.start.toFixed(2)}s - ${previousCue.end.toFixed(2)}s)`,
-          );
-        } else {
-          Logger.debug(
-            TAG,
-            `Subtitle cleared at ${currentTime.toFixed(2)}s (was: "${previousCue.text?.substring(0, 30)}..." at ${previousCue.start.toFixed(2)}s - ${previousCue.end.toFixed(2)}s)`,
-          );
-        }
+        Logger.debug(
+          TAG,
+          `Subtitle cleared at ${currentTime.toFixed(2)}s (was: "${previousCue.text?.substring(0, 30)}..." at ${previousCue.start.toFixed(2)}s - ${previousCue.end.toFixed(2)}s)`,
+        );
       }
     }
+
+    this.activeSubtitleCue = null;
+    this.activeSubtitleCues = [];
   }
 
   /**
@@ -4826,7 +4869,14 @@ export class CanvasRenderer {
     // const bufferWidth = this.width;
     // const bufferHeight = this.height;
 
-    if (!this.activeSubtitleCue) {
+    const activeCues =
+      this.activeSubtitleCues.length > 0
+        ? this.activeSubtitleCues
+        : this.activeSubtitleCue
+          ? [this.activeSubtitleCue]
+          : [];
+
+    if (activeCues.length === 0) {
       // Clear overlay if no active cue
       if (this.subtitleOverlay) {
         if (this._lastRenderedSubtitleKey !== "") {
@@ -4841,7 +4891,17 @@ export class CanvasRenderer {
       return;
     }
 
-    const cue = this.activeSubtitleCue;
+    let cue = this.activeSubtitleCue ?? activeCues[0];
+    // A cue without text (an image cue) goes through the image path below;
+    // if the primary has no text but another active cue does, draw that one.
+    if (!cue.text && !cue.image) {
+      cue = activeCues.find((active) => !!active.text) ?? cue;
+    }
+    // Primary first, then every other text cue, stacked underneath.
+    const extraCues = activeCues.filter(
+      (active) => active !== cue && !active.image && !!active.text,
+    );
+    const isSingleCue = activeCues.length === 1;
 
     // Image subtitles: Try HTML overlay first, fallback to canvas
     if (cue.image) {
@@ -4922,7 +4982,9 @@ export class CanvasRenderer {
       // movi-subtitle-fade keyframes in a tight loop). Result: subtitle
       // never finishes fading in during playback and only becomes visible
       // when the loop pauses.
-      const renderKey = `${cue.start.toFixed(3)}|${cue.text}`;
+      const renderKey = activeCues
+        .map((active) => `${active.start.toFixed(3)}|${active.text ?? ""}`)
+        .join("¦");
       if (renderKey === this._lastRenderedSubtitleKey) {
         return;
       }
@@ -4980,7 +5042,11 @@ export class CanvasRenderer {
         return idx >= 0 ? t.slice(0, idx) : t;
       };
       let ultimateText = renderText;
-      const activeIndex = this.subtitleCues.indexOf(this.activeSubtitleCue);
+      // The karaoke lookahead only makes sense for a single growing cue;
+      // with two overlapping languages it would chain the wrong text.
+      const activeIndex = isSingleCue
+        ? this.subtitleCues.indexOf(cue)
+        : -1;
       if (activeIndex >= 0) {
         let chainTail = visibleText;
         for (let i = activeIndex + 1; i < this.subtitleCues.length; i++) {
@@ -5015,13 +5081,19 @@ export class CanvasRenderer {
       // Per-line max gives the correct anchor offset; karaoke cues
       // (typically no \n) collapse to the same single measurement.
       const plainFull = stripGhost(ultimateText).replace(/<[^>]*>/g, "");
+      const extraPlain = extraCues.map((extra) =>
+        stripGhost(extra.text ?? "").replace(/<[^>]*>/g, ""),
+      );
       const measureCanvas = (this._subtitleMeasureCanvas ||=
         document.createElement("canvas"));
       const mctx = measureCanvas.getContext("2d");
       let fullWidth = 0;
       if (mctx) {
         mctx.font = fontSig;
-        for (const ln of plainFull.split("\n")) {
+        for (const ln of [
+          ...plainFull.split("\n"),
+          ...extraPlain.flatMap((text) => text.split("\n")),
+        ]) {
           const w = Math.ceil(mctx.measureText(ln).width);
           if (w > fullWidth) fullWidth = w;
         }
@@ -5039,13 +5111,14 @@ export class CanvasRenderer {
       // re-fades on every word and looks flickery.
       const previousPlain = this._lastRenderedSubtitlePlain;
       const isCumulativeGrowth =
+        isSingleCue &&
         !!previousPlain &&
         visibleText.startsWith(previousPlain) &&
         visibleText.length > previousPlain.length;
       const staticWordCount = isCumulativeGrowth
         ? previousPlain.split(/\s+/).filter(Boolean).length
         : 0;
-      this._lastRenderedSubtitlePlain = visibleText;
+      this._lastRenderedSubtitlePlain = isSingleCue ? visibleText : "";
       let cumulativeWordCount = 0;
       const linesHtml = lines
         .map((line) => {
@@ -5234,6 +5307,25 @@ export class CanvasRenderer {
         })
         .join("");
 
+      // Non-primary cues are stacked under the primary as plain lines. They
+      // skip the karaoke word spans and the inline formatting tags, which are
+      // tracked for the primary cue only.
+      let extraLineCount = 0;
+      const extraHtml = extraCues
+        .map((extra) => {
+          const extraLines = (extra.text ?? "")
+            .split("\n")
+            .filter((line) => line.trim());
+          extraLineCount += extraLines.length;
+          return extraLines
+            .map(
+              (line) =>
+                `<div class="movi-subtitle-line movi-subtitle-extra" part="subtitle">${escapeSubtitleText(line)}</div>`,
+            )
+            .join("");
+        })
+        .join("");
+
       // Layout:
       //   .anchor  — full-width container.
       //              When the full sentence FITS in the player's usable
@@ -5260,7 +5352,7 @@ export class CanvasRenderer {
         : ` style="text-align:center"`;
       this.subtitleOverlay.innerHTML =
         `<div class="movi-subtitle-anchor"${anchorStyle}>` +
-        `<div class="movi-subtitle-block">${linesHtml}</div>` +
+        `<div class="movi-subtitle-block">${linesHtml}${extraHtml}</div>` +
         `</div>`;
 
       // A karaoke cue that just wrapped onto another line has pushed whatever
@@ -5270,9 +5362,12 @@ export class CanvasRenderer {
       // the innerHTML above is rebuilt on every word, so an unconditional
       // animation would re-run on each karaoke tick — and only while the same
       // sentence is growing, so a brand-new cue simply appears.
+      const renderedLineCount = lines.length + extraLineCount;
       const lineCountGrew =
-        isCumulativeGrowth && lines.length > this._lastSubtitleLineCount;
-      this._lastSubtitleLineCount = lines.length;
+        isSingleCue &&
+        isCumulativeGrowth &&
+        renderedLineCount > this._lastSubtitleLineCount;
+      this._lastSubtitleLineCount = renderedLineCount;
       if (lineCountGrew) {
         const blockEl = this.subtitleOverlay.querySelector(
           ".movi-subtitle-block",

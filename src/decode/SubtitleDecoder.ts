@@ -14,6 +14,17 @@ export class SubtitleDecoder {
   private currentTrack: SubtitleTrack | null = null;
   private onCue: ((cue: SubtitleCue) => void) | null = null;
   private onError: ((error: Error) => void) | null = null;
+  /**
+   * Serializes decode calls. The WASM context holds one decoded AVSubtitle at
+   * a time, and reading its times/text is another async hop on top of the
+   * decode itself. Two packets dispatched back to back (two languages sharing
+   * a timestamp, a seek across a cue boundary) would otherwise overwrite each
+   * other before the first one was read, and all but the last cue would
+   * silently vanish.
+   */
+  private queue: Promise<void> = Promise.resolve();
+  /** Bumped by configure()/close(); queued packets from the old track are dropped. */
+  private generation = 0;
   
   constructor() {
     Logger.debug(TAG, 'Created');
@@ -36,6 +47,7 @@ export class SubtitleDecoder {
    */
   async configure(track: SubtitleTrack, extradata?: Uint8Array): Promise<boolean> {
     Logger.debug(TAG, `configure called: track=${track.id}, codec=${track.codec}, type=${track.subtitleType}`);
+    this.generation++;
     this.currentTrack = track;
     this.isConfigured = false;
 
@@ -65,9 +77,24 @@ export class SubtitleDecoder {
   }
   
   /**
-   * Decode a subtitle packet
+   * Decode a subtitle packet, queued behind any decode already running.
    */
   async decode(data: Uint8Array, timestamp: number, _keyframe: boolean, duration?: number): Promise<void> {
+    const generation = this.generation;
+    const run = this.queue.then(() =>
+      this.decodeNow(data, timestamp, _keyframe, duration, generation),
+    );
+    // Keep the chain alive even if a task rejects; decodeNow already reports
+    // the error through onError.
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  private async decodeNow(data: Uint8Array, timestamp: number, _keyframe: boolean, duration: number | undefined, generation: number): Promise<void> {
+    if (generation !== this.generation) {
+      Logger.debug(TAG, 'Dropping stale subtitle packet');
+      return;
+    }
     if (!this.isConfigured || !this.bindings || !this.currentTrack) {
       Logger.debug(TAG, `Skipping decode: configured=${this.isConfigured}, bindings=${!!this.bindings}, track=${!!this.currentTrack}`);
       return;

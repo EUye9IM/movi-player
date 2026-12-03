@@ -13473,6 +13473,9 @@ export class MoviPlayer extends EventEmitter<PlayerEventMap> {
       return result;
     }
 
+    // A muxed track takes over from an external subtitle file.
+    this.videoRenderer?.endExternalSubtitleCues();
+
     // A host renderer owns subtitles — reset it and configure for the new track,
     // skipping the internal decoder path entirely.
     if (this._customSubtitleRenderer && !this.streamWrapper) {
@@ -15699,21 +15702,29 @@ export class MoviPlayer extends EventEmitter<PlayerEventMap> {
   /** Start rendering external subtitle cues based on playback time */
   private startExternalSubtitles(): void {
     this.stopExternalSubtitles();
-    let lastIdx = -1;
+    // Seed the renderer's cache with the whole file so the transcript
+    // browser and delay lookups see every cue, not only the ones that have
+    // been on screen. The timer below then owns which of them are active.
+    this.videoRenderer?.setSubtitleCues(this._externalSubCues);
+    let lastKey = "";
     this._externalSubTimer = window.setInterval(() => {
       if (!this.videoRenderer) return;
       const time = this.clock.getTime();
-      // Find active cue
-      const idx = this._externalSubCues.findIndex(
-        (c) => time >= c.start && time <= c.end
-      );
-      if (idx !== lastIdx) {
-        lastIdx = idx;
-        if (idx >= 0) {
-          this.videoRenderer.setSubtitleCues([this._externalSubCues[idx]]);
-        } else {
-          this.videoRenderer.setSubtitleCues([]);
+      // Every external cue that covers this instant, not just the first:
+      // bilingual subtitle files put the two languages in separate cues
+      // with the same (or overlapping) timeline.
+      const active: SubtitleCue[] = [];
+      const activeIndices: number[] = [];
+      this._externalSubCues.forEach((cue, index) => {
+        if (time >= cue.start && time <= cue.end) {
+          active.push(cue);
+          activeIndices.push(index);
         }
+      });
+      const key = activeIndices.join(",");
+      if (key !== lastKey) {
+        lastKey = key;
+        this.videoRenderer.setActiveSubtitleCues(active);
       }
     }, 100); // 10Hz check — enough for subtitle timing
   }
