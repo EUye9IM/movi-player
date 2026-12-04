@@ -46,6 +46,25 @@ export function pickPrimarySubtitleCue(
 }
 
 /**
+ * True when a decoded ASS cue is vector-drawing data rather than dialogue.
+ *
+ * The WASM subtitle decoder strips `{\p1}` override blocks and hands back the
+ * path commands (`m -298 49.2 l 297.2 -66.8 ...`). libass would draw them; the
+ * built-in text overlay can only print them, which covers the picture in
+ * coordinates. Real dialogue always contains a character outside the path
+ * alphabet (CJK, Latin, kana); a drawing path contains only commands,
+ * numbers, signs and separators, and at least one coordinate.
+ */
+export function isAssDrawingCue(text: string | undefined): boolean {
+  if (!text) return false;
+  // The decoder turns any override tag containing \b/\i/\u into <b>/<i>/<u>
+  // (including \bord, \blur and \iclip), so a drawing can start with markup.
+  const value = text.replace(/<[^>]*>/g, " ").trim();
+  if (!value || !/[mlbspcn]/i.test(value) || !/\d/.test(value)) return false;
+  return /^[\s\d.,+\-mlbspcn]+$/i.test(value);
+}
+
+/**
  * Escape one plain subtitle line for the overlay. Non-primary cues take this
  * path: they are stacked as-is, without the karaoke word spans or the inline
  * formatting tags the primary line supports.

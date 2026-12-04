@@ -8,6 +8,7 @@ import type { SubtitleCue } from "../types";
 import { KARAOKE_GHOST_DELIM } from "./sanitizeVttHtml";
 import {
   escapeSubtitleText,
+  isAssDrawingCue,
   pickPrimarySubtitleCue,
   selectActiveSubtitleCues,
   SUBTITLE_EXTENDED_END_TOLERANCE,
@@ -4218,9 +4219,10 @@ export class CanvasRenderer {
    */
   setActiveSubtitleCues(cues: SubtitleCue[]): void {
     this.externalSubtitleCuesActive = true;
-    this.activeSubtitleCues = cues;
+    const visible = cues.filter((cue) => !isAssDrawingCue(cue.text));
+    this.activeSubtitleCues = visible;
     const adjustedTime = this.getCurrentPlaybackTime() - this.subtitleDelay;
-    this.activeSubtitleCue = pickPrimarySubtitleCue(cues, adjustedTime);
+    this.activeSubtitleCue = pickPrimarySubtitleCue(visible, adjustedTime);
     this.renderSubtitles();
   }
 
@@ -4267,7 +4269,7 @@ export class CanvasRenderer {
     const out: { start: number; end: number; text: string }[] = [];
     for (const cue of this.subtitleCues) {
       const text = cue.text;
-      if (typeof text === "string" && text.length > 0) {
+      if (typeof text === "string" && text.length > 0 && !isAssDrawingCue(text)) {
         out.push({ start: cue.start, end: cue.end, text });
       }
     }
@@ -4802,7 +4804,7 @@ export class CanvasRenderer {
     const matches = selectActiveSubtitleCues(
       this.subtitleCues,
       adjustedTime,
-    );
+    ).filter((cue) => !isAssDrawingCue(cue.text));
 
     if (matches.length > 0) {
       this.activeSubtitleCues = matches;
@@ -4827,7 +4829,7 @@ export class CanvasRenderer {
 
     // No cue matches. Keep the primary briefly within an extended end
     // tolerance so a gap of a few frames doesn't blink the caption off.
-    if (previousCue) {
+    if (previousCue && !isAssDrawingCue(previousCue.text)) {
       if (
         adjustedTime >= previousCue.start - SUBTITLE_START_TOLERANCE &&
         adjustedTime <= previousCue.end + SUBTITLE_EXTENDED_END_TOLERANCE

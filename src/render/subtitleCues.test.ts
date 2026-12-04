@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SubtitleCue } from "../types";
 import {
   escapeSubtitleText,
+  isAssDrawingCue,
   pickPrimarySubtitleCue,
   selectActiveSubtitleCues,
 } from "./subtitleCues";
@@ -63,5 +64,28 @@ describe("escapeSubtitleText", () => {
     expect(escapeSubtitleText("&lt;i&gt;hi&lt;/i&gt;")).toBe(
       "&lt;i&gt;hi&lt;/i&gt;",
     );
+  });
+});
+
+describe("isAssDrawingCue", () => {
+  it("recognises ASS vector paths", () => {
+    expect(isAssDrawingCue("m -298 49.2 l 297.2 -66.8 298 -53.2")).toBe(true);
+    expect(isAssDrawingCue("<b>m -298 49.2 l 297.2 -66.8")).toBe(true);
+    expect(isAssDrawingCue("<i><b>m -298 49.2 l 297.2 -66.8")).toBe(true);
+    expect(
+      isAssDrawingCue("-15 44 -12 45 b -10 47 -7 43 -10 41 -13 38"),
+    ).toBe(true);
+  });
+
+  it("keeps dialogue in every script", () => {
+    expect(isAssDrawingCue("我决定了 我要当音乐家")).toBe(false);
+    expect(isAssDrawingCue("決めた 俺 ミュージシャンになる")).toBe(false);
+    expect(isAssDrawingCue("Hello world")).toBe(false);
+  });
+
+  it("keeps plain numbers and empty text", () => {
+    expect(isAssDrawingCue("42")).toBe(false);
+    expect(isAssDrawingCue("")).toBe(false);
+    expect(isAssDrawingCue(undefined)).toBe(false);
   });
 });
